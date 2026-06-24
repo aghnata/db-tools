@@ -1,0 +1,340 @@
+<div class="read-sp-page">
+  <h1 class="page-title">&#128214; Read SP</h1>
+  <p class="page-subtitle">Understand a stored procedure — its purpose, parameters, tables, relationships, and behaviour.</p>
+
+  <!-- ── Controls ─────────────────────────────────────────────────────────── -->
+  <div class="controls">
+    <div class="control-group">
+      <label>Connection</label>
+      <select [ngModel]="selectedKey()" (ngModelChange)="selectedKey.set($event)">
+        @for (key of connectionKeys(); track key) {
+          <option [value]="key">{{ key }}</option>
+        }
+      </select>
+    </div>
+
+    <div class="control-group flex-1">
+      <label>Stored Procedure Name</label>
+      <input
+        type="text"
+        placeholder="e.g. dbo.usp_GetOrders"
+        [ngModel]="spName()"
+        (ngModelChange)="spName.set($event)"
+        (keydown.enter)="analyze()"
+      />
+    </div>
+
+    <button class="btn-read" [disabled]="loading() || !spName().trim()" (click)="analyze()">
+      @if (loading()) { Reading... } @else { &#128214; Read SP }
+    </button>
+  </div>
+
+  @if (error()) {
+    <div class="alert-error">&#10007; {{ error() }}</div>
+  }
+
+  @if (result(); as r) {
+    <!-- ── Header ──────────────────────────────────────────────────────────── -->
+    <div class="sp-header">
+      <div class="sp-title">
+        <span class="schema-label">{{ r.schemaName }}</span>
+        <span class="dot">.</span>
+        <span class="sp-name">{{ r.spName }}</span>
+      </div>
+      <div class="op-badges">
+        @for (op of r.operations; track op) {
+          <button
+            class="op-badge"
+            [class.op-badge--active]="activeOp() === op"
+            [style.color]="operationColor(op)"
+            [style.background]="activeOp() === op ? operationBg(op) : '#f5f5f5'"
+            [style.border-color]="operationColor(op)"
+            (click)="toggleOp(op)"
+            [title]="'Show ' + op + ' statements'"
+          >{{ op }} <span class="badge-chevron">{{ activeOp() === op ? '▲' : '▼' }}</span></button>
+        }
+      </div>
+    </div>
+
+    <!-- ── Op snippet panel ──────────────────────────────────────────────── -->
+    @if (activeOp(); as op) {
+      <div class="op-panel">
+        <div class="op-panel-header" [style.border-left-color]="operationColor(op)">
+          <span [style.color]="operationColor(op)" style="font-weight:700">{{ op }}</span>
+          statements in this SP
+          <span class="op-panel-count">({{ snippetsFor(op).length }})</span>
+        </div>
+        @if (snippetsFor(op).length === 0) {
+          <p class="op-panel-empty">No {{ op }} statements detected.</p>
+        }
+        @for (snippet of snippetsFor(op); track trackByIndex($index)) {
+          <div class="op-snippet-block">
+            <div class="op-snippet-num">#{{ $index + 1 }}</div>
+            <pre class="op-code">{{ snippet }}</pre>
+          </div>
+        }
+      </div>
+    }
+
+    <!-- ── Summary ────────────────────────────────────────────────────────── -->
+    @if (r.headerComment) {
+      <section class="section">
+        <h3 class="section-title">&#128172; Developer Comment</h3>
+        <blockquote class="header-comment">{{ r.headerComment }}</blockquote>
+      </section>
+    }
+
+    <section class="section">
+      <h3 class="section-title">&#129504; Generated Summary</h3>
+      <p class="summary-text">{{ r.generatedSummary }}</p>
+    </section>
+
+    <!-- ── Feature flags ─────────────────────────────────────────────────── -->
+    <section class="section">
+      <h3 class="section-title">&#9881; Behaviour Flags</h3>
+      <div class="flags-grid">
+        <div class="flag-card" [class.active]="r.hasErrorHandling">
+          <span class="flag-icon">&#128737;</span>
+          <span class="flag-label">Error Handling<br/><small>TRY/CATCH</small></span>
+        </div>
+        <div class="flag-card" [class.active]="r.hasTransactions">
+          <span class="flag-icon">&#128260;</span>
+          <span class="flag-label">Transactions<br/><small>BEGIN TRAN</small></span>
+        </div>
+        <div class="flag-card" [class.active]="r.hasResultSet">
+          <span class="flag-icon">&#128202;</span>
+          <span class="flag-label">Returns Result Set<br/><small>SELECT output</small></span>
+        </div>
+        <div class="flag-card" [class.active]="r.hasOutputParams">
+          <span class="flag-icon">&#128228;</span>
+          <span class="flag-label">Output Parameters<br/><small>OUTPUT keyword</small></span>
+        </div>
+        <div class="flag-card" [class.active]="r.hasReturnValue">
+          <span class="flag-icon">&#8617;</span>
+          <span class="flag-label">Return Value<br/><small>RETURN n</small></span>
+        </div>
+        <div class="flag-card" [class.active]="r.hasDynamicSql">
+          <span class="flag-icon">&#128295;</span>
+          <span class="flag-label">Dynamic SQL<br/><small>sp_executesql / EXEC</small></span>
+        </div>
+        <div class="flag-card" [class.active]="r.hasCursors">
+          <span class="flag-icon">&#128260;</span>
+          <span class="flag-label">Cursor<br/><small>Row-by-row loop</small></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Parameters ────────────────────────────────────────────────────── -->
+    @if (r.parameters.length > 0) {
+      <section class="section">
+        <h3 class="section-title">&#128196; Parameters ({{ r.parameters.length }})</h3>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Data Type</th>
+              <th>Direction</th>
+              <th>Default</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (p of r.parameters; track p.name) {
+              <tr>
+                <td><code>{{ p.name }}</code></td>
+                <td><span class="type-badge">{{ p.dataType }}</span></td>
+                <td>
+                  @if (p.isOutput) {
+                    <span class="dir-out">OUTPUT</span>
+                  } @else {
+                    <span class="dir-in">INPUT</span>
+                  }
+                </td>
+                <td>{{ p.defaultValue ?? '—' }}</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </section>
+    }
+
+    <!-- ── Tables ─────────────────────────────────────────────────────────── -->
+    @if (r.tables.length > 0) {
+      <section class="section">
+        <h3 class="section-title">&#128451; Tables Referenced ({{ r.tables.length }})</h3>
+        <div class="table-cards">
+          @for (t of r.tables; track t.name) {
+            <div class="table-card">
+              <div class="table-card-header">
+                <span class="table-name">{{ t.schemaName ? t.schemaName + '.' + t.name : t.name }}</span>
+                @if (t.aliases.length) { <span class="alias-badge">aliases: {{ t.aliases.join(', ') }}</span> }
+              </div>
+              <div class="join-type" [style.color]="joinColor(t.joinType)">{{ t.joinType }}</div>
+              <div class="op-row">
+                @for (op of t.operations; track op) {
+                  <span class="op-mini"
+                    [style.color]="operationColor(op)"
+                    [style.background]="operationBg(op)">{{ op }}</span>
+                }
+                @if (t.operations.length === 0) {
+                  <span class="op-mini" style="color:#aaa;background:#f5f5f5">—</span>
+                }
+              </div>
+            </div>
+          }
+        </div>
+      </section>
+    }
+
+    <!-- ── Relationships ─────────────────────────────────────────────────── -->
+    @if (r.relationships.length > 0) {
+      <section class="section">
+        <h3 class="section-title">&#128279; Join Relationships ({{ r.relationships.length }})</h3>
+        <div class="rel-list">
+          @for (rel of r.relationships; track trackByIndex($index)) {
+            <div class="rel-row">
+              <span class="rel-table">{{ qualifyTable(rel.leftTable) }}</span>
+              <span class="rel-arrow" [style.color]="joinColor(rel.joinType)">
+                &#8594; <span class="rel-join-type">{{ rel.joinType }}</span> &#8594;
+              </span>
+              <span class="rel-table">{{ qualifyTable(rel.rightTable) }}</span>
+              <code class="rel-condition">ON {{ rel.condition }}</code>
+            </div>
+          }
+        </div>
+      </section>
+    }
+
+    <!-- ── CTEs ───────────────────────────────────────────────────────────── -->
+    @if (r.ctes.length > 0) {
+      <section class="section">
+        <h3 class="section-title">&#128196; Common Table Expressions ({{ r.ctes.length }})</h3>
+        @for (cte of r.ctes; track trackByIndex($index)) {
+          <div class="cte-card">
+            <div class="cte-header" (click)="toggleCte($index)">
+              <span class="cte-name">{{ cte.name }}</span>
+              <span class="expand-icon">{{ expandedCte().has($index) ? '▲' : '▼' }}</span>
+            </div>
+            @if (expandedCte().has($index)) {
+              <pre class="code-snippet">{{ cte.definition }}</pre>
+            }
+          </div>
+        }
+      </section>
+    }
+
+    <!-- ── Temp tables ────────────────────────────────────────────────────── -->
+    @if (r.tempTables.length > 0) {
+      <section class="section">
+        <h3 class="section-title">&#128203; Temporary Tables ({{ r.tempTables.length }})</h3>
+        <div class="temp-list">
+          @for (t of r.tempTables; track t) {
+            <code class="temp-badge">{{ t }}</code>
+          }
+        </div>
+      </section>
+    }
+
+    <!-- ── Relation Objects ──────────────────────────────────────────────── -->
+    <div class="relations-btn-row">
+      <button class="btn-relations" (click)="showRelations.set(!showRelations())">
+        &#128279; {{ showRelations() ? 'Hide' : 'Show' }} All Relation Objects
+        @if (r.relatedObjects.length > 0) {
+          <span class="rel-total-badge">{{ r.relatedObjects.length }}</span>
+        }
+        <span class="expand-icon">{{ showRelations() ? '▲' : '▼' }}</span>
+      </button>
+    </div>
+
+    @if (showRelations()) {
+      <div class="relations-panel">
+
+        <!-- References (objects this SP uses) -->
+        <div class="rel-group">
+          <div class="rel-group-header references-header">
+            &#8594; This SP References
+            <span class="rel-group-count">{{ refsOf(r.relatedObjects, 'REFERENCES').length }}</span>
+          </div>
+          @if (refsOf(r.relatedObjects, 'REFERENCES').length === 0) {
+            <p class="rel-empty">No outbound dependencies found.</p>
+          }
+          <div class="rel-obj-grid">
+            @for (obj of refsOf(r.relatedObjects, 'REFERENCES'); track obj.objectName) {
+              <div class="rel-obj-card" [class.unresolved]="!obj.isResolved">
+                <span class="rel-type-badge"
+                  [style.color]="typeColor(obj.objectType)"
+                  [style.background]="typeBg(obj.objectType)">{{ friendlyType(obj.objectType) }}</span>
+                <span class="rel-obj-name">
+                  @if (obj.schemaName) { <span class="rel-schema">{{ obj.schemaName }}.</span> }{{ obj.objectName }}
+                </span>
+                @if (!obj.isResolved) { <span class="rel-unresolved-tag">cross-db</span> }
+              </div>
+            }
+          </div>
+        </div>
+
+        <!-- Referenced By (objects that call this SP) -->
+        <div class="rel-group">
+          <div class="rel-group-header referenced-by-header">
+            &#8592; Referenced By
+            <span class="rel-group-count">{{ refsOf(r.relatedObjects, 'REFERENCED_BY').length }}</span>
+          </div>
+          @if (refsOf(r.relatedObjects, 'REFERENCED_BY').length === 0) {
+            <p class="rel-empty">No objects in this database reference this SP.</p>
+          }
+          <div class="rel-obj-grid">
+            @for (obj of refsOf(r.relatedObjects, 'REFERENCED_BY'); track obj.objectName) {
+              <div class="rel-obj-card">
+                <span class="rel-type-badge"
+                  [style.color]="typeColor(obj.objectType)"
+                  [style.background]="typeBg(obj.objectType)">{{ friendlyType(obj.objectType) }}</span>
+                <span class="rel-obj-name">
+                  @if (obj.schemaName) { <span class="rel-schema">{{ obj.schemaName }}.</span> }{{ obj.objectName }}
+                </span>
+              </div>
+            }
+          </div>
+        </div>
+
+      </div>
+    }
+
+    <!-- ── ERD ─────────────────────────────────────────────────────────── -->
+    <div class="erd-btn-row">
+      <button class="btn-erd" (click)="toggleErd(r)" [disabled]="erdLoading()">
+        &#128262; {{ showErd() ? 'Hide ERD' : 'Show ERD' }}
+        @if (erdLoading()) { <span class="erd-spinner"></span> }
+        <span class="expand-icon">{{ showErd() ? '&#9650;' : '&#9660;' }}</span>
+      </button>
+    </div>
+
+    @if (erdError()) {
+      <div class="alert-error" style="margin-top:8px;">&#10007; {{ erdError() }}</div>
+    }
+
+    @if (showErd()) {
+      <div class="erd-panel" id="sp-erd-panel-wrap">
+        <div class="erd-toolbar">
+          <span class="erd-hint">Nodes = tables &bull; Edges = joins &bull; Drag nodes &bull; Scroll to zoom</span>
+          <button class="erd-fullscreen-btn" (click)="toggleErdFullscreen()" [title]="erdFullscreen() ? 'Exit full page' : 'View full page'">
+            {{ erdFullscreen() ? '&#9974; Exit Full Page' : '&#9974; Full Page' }}
+          </button>
+        </div>
+        <div id="sp-erd-container" class="erd-network-container"></div>
+      </div>
+    }
+
+    <!-- ── Definition ────────────────────────────────────────────────────── -->
+    <section class="section">
+      <h3 class="section-title toggle-def" (click)="showDefinition.set(!showDefinition())">
+        &#128196; Full SP Definition
+        <span class="expand-icon">{{ showDefinition() ? '▲' : '▼' }}</span>
+        <button class="btn-copy" (click)="$event.stopPropagation(); copyDefinition(r.definition)">
+          {{ copiedDef() ? '✔ Copied!' : '⎘ Copy' }}
+        </button>
+      </h3>
+      @if (showDefinition()) {
+        <pre class="definition">{{ r.definition }}</pre>
+      }
+    </section>
+  }
+</div>

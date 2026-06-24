@@ -1,0 +1,53 @@
+# Root
+.env
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDEs and editors
+.idea/
+.project
+.classpath
+.c9/
+*.launch
+.settings/
+*.sublime-workspace
+.history/
+
+# Visual Studio Code (shared workspace settings)
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+!.vscode/mcp.json
+
+# Backend (.NET)
+db-tools-be/.vs/
+db-tools-be/bin/
+db-tools-be/obj/
+db-tools-be/**/*.user
+db-tools-be/**/appsettings.json
+
+# Backend tests (.NET)
+db-tools-be.Tests/bin/
+db-tools-be.Tests/obj/
+
+# Frontend (Angular)
+db-tools-fe/node_modules/
+db-tools-fe/dist/
+db-tools-fe/tmp/
+db-tools-fe/out-tsc/
+db-tools-fe/bazel-out/
+db-tools-fe/.angular/cache/
+db-tools-fe/.sass-cache/
+db-tools-fe/connect.lock
+db-tools-fe/coverage/
+db-tools-fe/libpeerconnection.log
+db-tools-fe/testem.log
+db-tools-fe/typings/
+db-tools-fe/__screenshots__/
+db-tools-fe/npm-debug.log
+db-tools-fe/yarn-error.log

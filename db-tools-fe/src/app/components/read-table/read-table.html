@@ -1,0 +1,317 @@
+<div class="read-table-page">
+  <h1 class="page-title">&#128451; Read Table</h1>
+  <p class="page-subtitle">Explore a table — columns, indexes, foreign keys, constraints, triggers, stats and more.</p>
+
+  <!-- ── Controls ─────────────────────────────────────────────────────────── -->
+  <div class="controls">
+    <div class="control-group">
+      <label>Connection</label>
+      <select [ngModel]="selectedKey()" (ngModelChange)="selectedKey.set($event)">
+        @for (key of connectionKeys(); track key) {
+          <option [value]="key">{{ key }}</option>
+        }
+      </select>
+    </div>
+
+    <div class="control-group flex-1">
+      <label>Table Name</label>
+      <div class="suggestion-wrapper">
+        <input
+          type="text"
+          placeholder="e.g. [MasterData].[CurrencyConversion]  or  dbo.Orders  or  Orders"
+          [value]="tableName()"
+          (input)="onTableNameInput($any($event).target.value)"
+          (keydown.enter)="analyze()"
+          (focus)="showSuggestions.set(suggestions().length > 0)"
+          autocomplete="off"
+        />
+        @if (showSuggestions() && suggestions().length > 0) {
+          <ul class="suggestion-list">
+            @for (s of suggestions(); track s) {
+              <li class="suggestion-item" (mousedown)="selectSuggestion(s)">{{ s }}</li>
+            }
+          </ul>
+        }
+      </div>
+    </div>
+
+    <button class="btn-analyze" [disabled]="loading() || !tableName().trim()" (click)="analyze()">
+      @if (loading()) { Loading... } @else { &#128451; Read Table }
+    </button>
+  </div>
+
+  @if (error()) {
+    <div class="alert-error">&#10007; {{ error() }}</div>
+  }
+
+  @if (result(); as r) {
+
+    <!-- ── Table Header ──────────────────────────────────────────────────── -->
+    <div class="table-header">
+      <div class="table-title">
+        <span class="schema-label">{{ r.schemaName }}</span>
+        <span class="dot">.</span>
+        <span class="tbl-name">{{ r.tableName }}</span>
+      </div>
+      <div class="header-stats">
+        @if (r.stats) {
+          <span class="stat-chip rows-chip">&#128202; {{ r.stats.rowCount | number }} rows</span>
+          <span class="stat-chip size-chip">&#128190; {{ r.stats.dataSizeMB | number:'1.1-1' }} MB data</span>
+          @if (r.stats.indexSizeMB > 0) {
+            <span class="stat-chip idx-chip">&#128195; {{ r.stats.indexSizeMB | number:'1.1-1' }} MB indexes</span>
+          }
+        }
+      </div>
+    </div>
+
+    <!-- ── Summary ───────────────────────────────────────────────────────── -->
+    <section class="section">
+      <h3 class="section-title">&#129504; Summary</h3>
+      <p class="summary-text">{{ r.generatedSummary }}</p>
+    </section>
+
+    <!-- ── Feature flags ─────────────────────────────────────────────────── -->
+    <section class="section">
+      <h3 class="section-title">&#9881; Flags</h3>
+      <div class="flags-grid">
+        <div class="flag-card" [class.active]="r.hasIdentityColumn">
+          <span class="flag-icon">&#9889;</span>
+          <span class="flag-label">Identity Column<br/><small>Auto-increment</small></span>
+        </div>
+        <div class="flag-card" [class.active]="r.hasComputedColumns">
+          <span class="flag-icon">&#128260;</span>
+          <span class="flag-label">Computed Columns<br/><small>Derived values</small></span>
+        </div>
+        <div class="flag-card" [class.active]="r.hasTriggers">
+          <span class="flag-icon">&#9889;</span>
+          <span class="flag-label">Triggers<br/><small>{{ r.triggers.length }} trigger(s)</small></span>
+        </div>
+        <div class="flag-card" [class.active]="r.hasCheckConstraints">
+          <span class="flag-icon">&#128737;</span>
+          <span class="flag-label">Check Constraints<br/><small>Validation rules</small></span>
+        </div>
+        <div class="flag-card" [class.active]="fksOf(r.foreignKeys,'OUTBOUND').length > 0">
+          <span class="flag-icon">&#8594;</span>
+          <span class="flag-label">Outbound FKs<br/><small>References {{ fksOf(r.foreignKeys,'OUTBOUND').length }} column(s)</small></span>
+        </div>
+        <div class="flag-card" [class.active]="fksOf(r.foreignKeys,'INBOUND').length > 0">
+          <span class="flag-icon">&#8592;</span>
+          <span class="flag-label">Inbound FKs<br/><small>Referenced by {{ fksOf(r.foreignKeys,'INBOUND').length }} column(s)</small></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Columns ────────────────────────────────────────────────────────── -->
+    <section class="section">
+      <h3 class="section-title">&#128202; Columns ({{ r.columns.length }})</h3>
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Name</th>
+              <th>Data Type</th>
+              <th>Nullable</th>
+              <th>Default</th>
+              <th>Flags</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (col of r.columns; track col.name) {
+              <tr [class.pk-row]="col.isPrimaryKey">
+                <td class="ord-cell">{{ col.ordinalPosition }}</td>
+                <td class="name-cell"><code>{{ col.name }}</code></td>
+                <td><span class="type-badge">{{ col.dataType }}</span></td>
+                <td>
+                  @if (col.isNullable) {
+                    <span class="null-yes">NULL</span>
+                  } @else {
+                    <span class="null-no">NOT NULL</span>
+                  }
+                </td>
+                <td class="default-cell">{{ col.defaultValue ?? '—' }}</td>
+                <td class="flags-cell">
+                  @if (col.isPrimaryKey) { <span class="col-flag pk-flag">PK</span> }
+                  @if (col.isIdentity)   { <span class="col-flag id-flag">IDENTITY</span> }
+                  @if (col.isComputed)   { <span class="col-flag comp-flag">COMPUTED</span> }
+                  @if (col.fkRefTable)   {
+                    <span class="col-flag fk-flag" [title]="col.fkRefSchema + '.' + col.fkRefTable + '.' + col.fkRefColumn">
+                      FK &#8594; {{ col.fkRefTable }}
+                    </span>
+                  }
+                </td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ── Indexes ────────────────────────────────────────────────────────── -->
+    @if (r.indexes.length > 0) {
+      <section class="section">
+        <h3 class="section-title">&#128195; Indexes ({{ r.indexes.length }})</h3>
+        <div class="index-cards">
+          @for (idx of r.indexes; track idx.name) {
+            <div class="index-card" [class.pk-card]="idx.isPrimaryKey">
+              <div class="index-card-header">
+                <span class="index-name">{{ idx.name }}</span>
+                <div class="index-badges">
+                  <span class="idx-type-badge">{{ idx.indexType }}</span>
+                  @if (idx.isPrimaryKey) { <span class="idx-flag pk-flag">PRIMARY KEY</span> }
+                  @if (idx.isUnique && !idx.isPrimaryKey) { <span class="idx-flag uq-flag">UNIQUE</span> }
+                </div>
+              </div>
+              <div class="index-cols">
+                <span class="cols-label">Key:</span>
+                @for (c of idx.keyColumns; track c) {
+                  <code class="idx-col">{{ c }}</code>
+                }
+              </div>
+              @if (idx.includedColumns.length > 0) {
+                <div class="index-cols include-cols">
+                  <span class="cols-label">Include:</span>
+                  @for (c of idx.includedColumns; track c) {
+                    <code class="idx-col inc">{{ c }}</code>
+                  }
+                </div>
+              }
+            </div>
+          }
+        </div>
+      </section>
+    }
+
+    <!-- ── Foreign Keys ───────────────────────────────────────────────────── -->
+    @if (r.foreignKeys.length > 0) {
+      <section class="section">
+        <h3 class="section-title">&#128279; Foreign Keys ({{ r.foreignKeys.length }})</h3>
+
+        @if (fksOf(r.foreignKeys, 'OUTBOUND').length > 0) {
+          <div class="fk-group">
+            <div class="fk-group-title outbound-title">&#8594; Outbound — This table references</div>
+            @for (fk of fksOf(r.foreignKeys, 'OUTBOUND'); track fk.name) {
+              <div class="fk-row">
+                <span class="fk-name">{{ fk.name }}</span>
+                <code class="fk-col">{{ fk.fromColumn }}</code>
+                <span class="fk-arrow">&#8594;</span>
+                <span class="fk-target">{{ fk.toSchema }}.{{ fk.toTable }}.{{ fk.toColumn }}</span>
+              </div>
+            }
+          </div>
+        }
+
+        @if (fksOf(r.foreignKeys, 'INBOUND').length > 0) {
+          <div class="fk-group" style="margin-top: 12px;">
+            <div class="fk-group-title inbound-title">&#8592; Inbound — Other tables reference this</div>
+            @for (fk of fksOf(r.foreignKeys, 'INBOUND'); track fk.name) {
+              <div class="fk-row">
+                <span class="fk-name">{{ fk.name }}</span>
+                <span class="fk-source">{{ fk.fromSchema }}.{{ fk.fromTable }}</span>
+                <code class="fk-col">{{ fk.fromColumn }}</code>
+                <span class="fk-arrow">&#8594;</span>
+                <code class="fk-col">{{ fk.toColumn }}</code>
+              </div>
+            }
+          </div>
+        }
+
+        <!-- ── Show ERD button ─────────────────────────────────────────── -->
+        <div class="erd-btn-row">
+          <button class="btn-erd" (click)="toggleErd(r)" [disabled]="erdLoading()">
+            &#127968; {{ showErd() ? 'Hide ERD' : 'Show ERD' }}
+            @if (erdLoading()) { <span class="erd-spinner"></span> }
+            <span class="expand-icon">{{ showErd() ? '▲' : '▼' }}</span>
+          </button>
+        </div>
+
+        @if (erdError()) {
+          <div class="alert-error" style="margin-top:8px;">&#10007; {{ erdError() }}</div>
+        }
+
+        @if (showErd()) {
+          <div class="erd-panel" id="erd-panel-wrap">
+            <div class="erd-toolbar">
+              <span class="erd-hint">Drag nodes &bull; Scroll to zoom &bull; Drag canvas to pan</span>
+              <button class="erd-fullscreen-btn" (click)="toggleErdFullscreen()" [title]="erdFullscreen() ? 'Exit full page' : 'View full page'">
+                {{ erdFullscreen() ? '&#x26F6; Exit Full Page' : '&#x26F6; Full Page' }}
+              </button>
+            </div>
+            <div id="erd-container" class="erd-network-container"></div>
+          </div>
+        }
+      </section>
+    }
+
+    <!-- ── Check Constraints ─────────────────────────────────────────────── -->
+    @if (r.constraints.length > 0) {
+      <section class="section">
+        <h3 class="section-title">&#128737; Check Constraints ({{ r.constraints.length }})</h3>
+        <div class="constraint-list">
+          @for (c of r.constraints; track c.name) {
+            <div class="constraint-row">
+              <span class="constraint-name">{{ c.name }}</span>
+              @if (c.column) { <span class="constraint-col">{{ c.column }}</span> }
+              <code class="constraint-def">{{ c.definition }}</code>
+            </div>
+          }
+        </div>
+      </section>
+    }
+
+    <!-- ── Triggers ───────────────────────────────────────────────────────── -->
+    @if (r.triggers.length > 0) {
+      <section class="section">
+        <h3 class="section-title">&#9889; Triggers ({{ r.triggers.length }})</h3>
+        @for (t of r.triggers; track trackByIndex($index)) {
+          <div class="trigger-card">
+            <div class="trigger-header" (click)="toggleTrigger($index)">
+              <span class="trigger-name">{{ t.name }}</span>
+              <span class="trigger-events">{{ t.events }}</span>
+              @if (!t.isEnabled) { <span class="trigger-disabled">DISABLED</span> }
+              <button class="btn-copy-sm" (click)="$event.stopPropagation(); copyTrigger(t.definition ?? '', $index)">
+                {{ copiedTrigger() === $index ? '✔' : '⎘' }}
+              </button>
+              <span class="expand-icon">{{ expandedTrigger().has($index) ? '▲' : '▼' }}</span>
+            </div>
+            @if (expandedTrigger().has($index) && t.definition) {
+              <pre class="trigger-code">{{ t.definition }}</pre>
+            }
+          </div>
+        }
+      </section>
+    }
+
+    <!-- ── Related Objects ───────────────────────────────────────────────── -->
+    <div class="relations-btn-row">
+      <button class="btn-relations" (click)="showRelations.set(!showRelations())">
+        &#128279; {{ showRelations() ? 'Hide' : 'Show' }} Objects Using This Table
+        @if (r.relatedObjects.length > 0) {
+          <span class="rel-total-badge">{{ r.relatedObjects.length }}</span>
+        }
+        <span class="expand-icon">{{ showRelations() ? '▲' : '▼' }}</span>
+      </button>
+    </div>
+
+    @if (showRelations()) {
+      <div class="relations-panel">
+        @if (r.relatedObjects.length === 0) {
+          <p class="rel-empty">No SPs, views or functions reference this table in the selected database.</p>
+        }
+        <div class="rel-obj-list">
+          @for (obj of r.relatedObjects; track obj.objectName) {
+            <div class="rel-obj-row">
+              <span class="rel-type-badge"
+                [style.color]="typeColor(obj.objectType)"
+                [style.background]="typeBg(obj.objectType)">{{ friendlyType(obj.objectType) }}</span>
+              <span class="rel-obj-name">
+                @if (obj.schemaName) { <span class="rel-schema">{{ obj.schemaName }}.</span> }{{ obj.objectName }}
+              </span>
+            </div>
+          }
+        </div>
+      </div>
+    }
+
+  }
+</div>

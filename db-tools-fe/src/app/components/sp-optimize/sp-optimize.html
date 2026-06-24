@@ -1,0 +1,233 @@
+<div class="sp-optimize-page">
+  <h1 class="page-title">&#9889; Optimize SP</h1>
+  <p class="page-subtitle">Analyze a stored procedure for performance issues, anti-patterns, and missing indexes.</p>
+
+  <!-- ── Controls ─────────────────────────────────────────────────────────── -->
+  <div class="controls">
+    <div class="control-group">
+      <label>Connection</label>
+      <select [ngModel]="selectedKey()" (ngModelChange)="selectedKey.set($event)">
+        @for (key of connectionKeys(); track key) {
+          <option [value]="key">{{ key }}</option>
+        }
+      </select>
+    </div>
+
+    <div class="control-group">
+      <label>Missing Index Approach</label>
+      <select [ngModel]="approach()" (ngModelChange)="approach.set($event)">
+        <option value="DMV">DMV (runtime history)</option>
+        <option value="ExecutionPlan">Execution Plan (compile-time)</option>
+      </select>
+    </div>
+
+    <div class="control-group flex-1">
+      <label>Stored Procedure Name</label>
+      <input
+        type="text"
+        placeholder="e.g. dbo.usp_GetOrders or usp_GetOrders"
+        [ngModel]="spName()"
+        (ngModelChange)="spName.set($event)"
+        (keydown.enter)="analyze()"
+      />
+    </div>
+
+    <button class="btn-analyze" [disabled]="loading() || !spName().trim()" (click)="analyze()">
+      @if (loading()) { Analyzing... } @else { &#128269; Analyze }
+    </button>
+  </div>
+
+  @if (error()) {
+    <div class="alert-error">&#10007; {{ error() }}</div>
+  }
+
+  <!-- ── Results ───────────────────────────────────────────────────────────── -->
+  @if (runSuccess()) {
+    <div class="info-note success-note">&#10003; {{ runSuccess() }} Refreshing analysis…</div>
+  }
+
+  @if (result(); as r) {
+    <!-- Score banner -->
+    <div class="score-banner" [style.border-color]="scoreColor(r.score)">
+      <div class="score-circle" [style.color]="scoreColor(r.score)" [style.border-color]="scoreColor(r.score)">
+        {{ r.score }}
+      </div>
+      <div class="score-info">
+        <div class="score-label" [style.color]="scoreColor(r.score)">
+          {{ r.isOptimized ? '&#10003; Well Optimized' : '&#9888; Needs Attention' }}
+        </div>
+        <div class="score-sp">{{ r.schemaName }}.{{ r.spName }}</div>
+        <div class="score-summary">
+          {{ r.issues.length }} issue(s) found &nbsp;|&nbsp;
+          {{ r.missingIndexes.length }} missing index recommendation(s)
+        </div>
+      </div>
+    </div>
+
+    <!-- ── Runtime Stats ─────────────────────────────────────────────────── -->
+    @if (r.runtimeStats) {
+      <section class="section">
+        <h3 class="section-title">&#128200; Runtime Statistics (from cache)</h3>
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-val">{{ r.runtimeStats.executionCount | number }}</div>
+            <div class="stat-lbl">Executions</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">{{ r.runtimeStats.avgDurationMs | number:'1.1-1' }} ms</div>
+            <div class="stat-lbl">Avg Duration</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">{{ r.runtimeStats.avgLogicalReads | number:'1.0-0' }}</div>
+            <div class="stat-lbl">Avg Logical Reads</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">{{ r.runtimeStats.avgCpuMs | number:'1.1-1' }} ms</div>
+            <div class="stat-lbl">Avg CPU Time</div>
+          </div>
+          @if (r.runtimeStats.lastExecutionTime) {
+            <div class="stat-card">
+              <div class="stat-val">{{ r.runtimeStats.lastExecutionTime | date:'yyyy-MM-dd HH:mm' }}</div>
+              <div class="stat-lbl">Last Executed</div>
+            </div>
+          }
+        </div>
+      </section>
+    } @else {
+      <div class="info-note">&#8505; No runtime statistics are available because the SP has not been executed since the last SQL Server restart. Run the SP with parameters that result in long execution times and have optimization potential to get indexing recommendations. </div>
+      <button class="btn-run-sp" (click)="openRunPanel()" [disabled]="showRunPanel()">
+        &#9654; Run The SP
+      </button>
+
+      @if (runError() && !showRunPanel()) {
+        <div class="alert-error" style="margin-top:10px">&#10007; {{ runError() }}</div>
+      }
+
+      @if (showRunPanel()) {
+        <div class="run-panel">
+          <div class="run-panel-title">&#9654; Run SP: {{ spName() }}</div>
+
+          @if (runParams().length === 0) {
+            <p class="run-no-params">This SP has no parameters.</p>
+          } @else {
+            <div class="run-params-grid">
+              @for (p of runParams(); track p.name) {
+                <label class="run-param-label">
+                  {{ p.name }}
+                  <span class="run-param-type">{{ p.dataType }}</span>
+                  @if (p.hasDefault) { <span class="run-param-opt">optional</span> }
+                  @if (p.isOutput)   { <span class="run-param-out">OUTPUT</span>   }
+                </label>
+                <input
+                  class="run-param-input"
+                  type="text"
+                  [placeholder]="p.hasDefault ? 'leave blank to use default' : 'required'"
+                  [ngModel]="runParamValues()[p.name]"
+                  (ngModelChange)="setParamValue(p.name, $event)"
+                />
+              }
+            </div>
+          }
+
+          @if (runError()) {
+            <div class="alert-error" style="margin-top:10px">&#10007; {{ runError() }}</div>
+          }
+
+          <div class="run-actions">
+            <button class="btn-execute" (click)="runSp()" [disabled]="runLoading()">
+              @if (runLoading()) { Executing... } @else { &#9654; Execute }
+            </button>
+            <button class="btn-cancel" (click)="cancelRun()">Cancel</button>
+          </div>
+        </div>
+      }
+    }
+
+    <!-- ── Issues ────────────────────────────────────────────────────────── -->
+    @if (r.issues.length > 0) {
+      <section class="section">
+        <h3 class="section-title">&#9888; Issues &amp; Recommendations</h3>
+        <div class="issue-list">
+          @for (issue of r.issues; track trackByIndex($index)) {
+            <div class="issue-card" [style.background]="severityBg(issue.severity)">
+              <div class="issue-header" (click)="toggleIssue($index)">
+                <span class="severity-badge" [style.background]="severityColor(issue.severity)">
+                  {{ issue.severity }}
+                </span>
+                <span class="issue-category">{{ issue.category }}</span>
+                <span class="issue-title">{{ issue.issue }}</span>
+                <span class="expand-icon">{{ expandedIndex().has($index) ? '&#9650;' : '&#9660;' }}</span>
+              </div>
+
+              @if (expandedIndex().has($index)) {
+                <div class="issue-body">
+                  <div class="recommendation">&#128161; {{ issue.recommendation }}</div>
+                  @if (issue.codeSnippet) {
+                    <div class="snippet-label">&#128269; Detected Pattern</div>
+                    <pre class="code-snippet">{{ issue.codeSnippet }}</pre>
+                  }
+                  @if (issue.suggestionCorrectCode) {
+                    <div class="snippet-label suggestion-label">&#9989; Suggested Fix</div>
+                    <pre class="code-snippet suggestion-code">{{ issue.suggestionCorrectCode }}</pre>
+                  }
+                </div>
+              }
+            </div>
+          }
+        </div>
+      </section>
+    } @else {
+      <div class="info-note success-note">&#10003; No static analysis issues detected.</div>
+    }
+
+    <!-- ── Missing Indexes ───────────────────────────────────────────────── -->
+    @if (r.missingIndexMessage) {
+      <section class="section">
+        <h3 class="section-title">
+          &#128200; Missing Index Recommendations
+          <span class="approach-badge">&#128196; Execution Plan</span>
+        </h3>
+        <div class="info-note">&#9432; {{ r.missingIndexMessage }}</div>
+      </section>
+    } @else if (r.missingIndexes.length > 0) {
+      <section class="section">
+        <h3 class="section-title">
+          &#128200; Missing Index Recommendations
+          <span class="approach-badge">{{ r.missingIndexSource === 'ExecutionPlan' ? '&#128196; Execution Plan' : '&#128202; DMV' }}</span>
+        </h3>
+        @for (idx of r.missingIndexes; track trackByIndex($index)) {
+          <div class="index-card">
+            <div class="index-header">
+              <span class="impact-badge">{{ idx.avgUserImpact }}% impact</span>
+              <span class="index-table">{{ idx.tableName }}</span>
+              <span class="index-meta">{{ idx.userSeeks | number }} seeks &nbsp;|&nbsp; {{ idx.userScans | number }} scans</span>
+            </div>
+            <div class="index-cols">
+              @if (idx.equalityColumns) {
+                <div><span class="col-label">Equality:</span> {{ idx.equalityColumns }}</div>
+              }
+              @if (idx.inequalityColumns) {
+                <div><span class="col-label">Inequality:</span> {{ idx.inequalityColumns }}</div>
+              }
+              @if (idx.includedColumns) {
+                <div><span class="col-label">Include:</span> {{ idx.includedColumns }}</div>
+              }
+            </div>
+            <pre class="code-snippet">{{ idx.createIndexScript }}</pre>
+          </div>
+        }
+      </section>
+    }
+
+    <!-- ── SP Definition ────────────────────────────────────────────────── -->
+    <section class="section">
+      <h3 class="section-title toggle-def" (click)="showDefinition.set(!showDefinition())">
+        &#128196; SP Definition
+        <span class="expand-icon">{{ showDefinition() ? '&#9650;' : '&#9660;' }}</span>
+      </h3>
+      @if (showDefinition()) {
+        <pre class="definition">{{ r.definition }}</pre>
+      }
+    </section>
+  }
+</div>

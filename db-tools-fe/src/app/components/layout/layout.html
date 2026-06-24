@@ -1,0 +1,30 @@
+<div class="app-layout">
+  <nav class="sidebar">
+    <div class="sidebar-header">
+      <h2>DB Tools</h2>
+    </div>
+    <ul class="nav-list">
+      <li>
+        <a routerLink="/read-table" routerLinkActive="active">
+          <span class="nav-icon">&#128451;</span>
+          Read Table
+        </a>
+      </li>
+      <li>
+        <a routerLink="/read-sp" routerLinkActive="active">
+          <span class="nav-icon">&#128214;</span>
+          Read SP
+        </a>
+      </li>
+      <li>
+        <a routerLink="/sp-optimize" routerLinkActive="active">
+          <span class="nav-icon">&#9889;</span>
+          Optimize SP
+        </a>
+      </li>
+    </ul>
+  </nav>
+  <main class="content">
+    <router-outlet />
+  </main>
+</div>

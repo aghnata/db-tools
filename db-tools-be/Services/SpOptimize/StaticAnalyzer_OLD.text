@@ -1,0 +1,604 @@
+using System.Text.RegularExpressions;
+using db_tools_be.Interfaces;
+using db_tools_be.Models;
+
+namespace db_tools_be.Services.SpOptimize;
+
+public sealed class StaticAnalyzer : IStaticAnalyzer
+{
+    public List<SpOptimizationIssue> Analyze(string definition)
+    {
+        var issues = new List<SpOptimizationIssue>();
+        var text   = definition;
+
+        // ── SELECT * ──────────────────────────────────────────────────────
+        var selectStarFull = Regex.Match(text, @"\bSELECT\s+\*\s+FROM\s+([\w\.\[\]]+)", RegexOptions.IgnoreCase);
+        if (selectStarFull.Success || Regex.IsMatch(text, @"\bSELECT\s+\*", RegexOptions.IgnoreCase))
+        {
+            var tbl = selectStarFull.Success ? selectStarFull.Groups[1].Value : "dbo.TableName";
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "Medium",
+                Category             = "Query Pattern",
+                Issue                = "SELECT * usage detected",
+                Recommendation       = "Specify only the columns you need. SELECT * causes unnecessary I/O, breaks column-level indexing, and breaks callers when columns are added or removed.",
+                CodeSnippet          = SnippetAround(text, @"\bSELECT\s+\*"),
+                SuggestionCorrectCode = SuggestSelectStar(tbl)
+            });
+        }
+
+        // ── NOLOCK / READ UNCOMMITTED ─────────────────────────────────────
+        var nolockFull = Regex.Match(text, @"(?:FROM|JOIN)\s+([\w\.\[\]]+)(?:\s+\w+)?\s+WITH\s*\(\s*NOLOCK\s*\)", RegexOptions.IgnoreCase);
+        if (nolockFull.Success)
+        {
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "Medium",
+                Category             = "Performance",
+                Issue                = "NOLOCK / READ UNCOMMITTED hint detected",
+                Recommendation       = "NOLOCK can return dirty, phantom, or duplicate rows. Use READ COMMITTED SNAPSHOT (RCSI) at the database level instead for non-blocking reads without dirty reads.",
+                CodeSnippet          = SnippetAround(text, @"\bNOLOCK\b"),
+                SuggestionCorrectCode = SuggestNolock(nolockFull.Groups[1].Value)
+            });
+        }
+        else if (Regex.IsMatch(text, @"\bNOLOCK\b|\bREAD\s+UNCOMMITTED\b", RegexOptions.IgnoreCase))
+        {
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "Medium",
+                Category             = "Performance",
+                Issue                = "NOLOCK / READ UNCOMMITTED hint detected",
+                Recommendation       = "NOLOCK can return dirty, phantom, or duplicate rows. Use READ COMMITTED SNAPSHOT (RCSI) at the database level instead for non-blocking reads without dirty reads.",
+                CodeSnippet          = SnippetAround(text, @"\bNOLOCK\b|\bREAD\s+UNCOMMITTED\b"),
+                SuggestionCorrectCode = SuggestNolock(null)
+            });
+        }
+
+        // ── Non-sargable functions ─────────────────────────────────────────
+        // Require fn() to appear DIRECTLY after WHERE / AND / OR (with optional opening
+        // parentheses for grouped predicates like WHERE (fn(...) = ...)). This prevents
+        // false positives from CAST/CONVERT used in SELECT lists, SET statements, CATCH
+        // blocks, or any other non-predicate position.
+        foreach (var (fn, recommendation) in NonSargableFunctions)
+        {
+            var pattern = $@"(?:\bWHERE\b|\bAND\b|\bOR\b)\s*\(*\s*\b({fn})\s*\(";
+            var fnMatch = Regex.Match(text, pattern, RegexOptions.IgnoreCase);
+            if (!fnMatch.Success) continue;
+
+            int fnStart = fnMatch.Groups[1].Index;
+            int snipS   = Math.Max(0, fnStart - 60);
+            int snipE   = Math.Min(text.Length, fnStart + fn.Length + 80);
+            var snippet = Regex.Replace(text[snipS..snipE].Trim(), @"\s+", " ");
+
+            // Extract the relevant argument to check whether it's a column or a @parameter.
+            // CONVERT(type, col) — the column is the 2nd argument.
+            // All others          — the column is the 1st argument.
+            var argPattern = fn.Equals("CONVERT", StringComparison.OrdinalIgnoreCase)
+                ? $@"\bCONVERT\s*\([^,]+,\s*([\w\.\[\]]+)"
+                : $@"\b{fn}\s*\(\s*([\w\.\[\]]+)";
+            var argMatch = Regex.Match(snippet, argPattern, RegexOptions.IgnoreCase);
+            var predicateArg = argMatch.Success ? argMatch.Groups[1].Value : string.Empty;
+
+            // Skip if the function wraps a @parameter — that is not a non-sargable index issue.
+            if (predicateArg.StartsWith("@", StringComparison.Ordinal)) continue;
+
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "High",
+                Category             = "Index",
+                Issue                = $"Non-sargable predicate: {fn}() wrapping a column in WHERE clause",
+                Recommendation       = recommendation,
+                CodeSnippet          = snippet,
+                SuggestionCorrectCode = SuggestNonSargable(fn, snippet)
+            });
+        }
+
+        // ── LIKE leading wildcard ──────────────────────────────────────────
+        var likeMatch = Regex.Match(text, @"(\w+)\s+LIKE\s+'%", RegexOptions.IgnoreCase);
+        if (likeMatch.Success)
+        {
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "High",
+                Category             = "Index",
+                Issue                = "Leading wildcard LIKE '%...' detected",
+                Recommendation       = "LIKE '%value' cannot use a standard B-tree index and causes a full table scan. Consider a Full-Text index (CONTAINS/FREETEXT) or restructure the search so the wildcard is trailing: LIKE 'value%'.",
+                CodeSnippet          = SnippetAround(text, @"LIKE\s+'%"),
+                SuggestionCorrectCode = SuggestLike(likeMatch.Groups[1].Value)
+            });
+        }
+
+        // ── CURSOR ────────────────────────────────────────────────────────
+        var cursorMatch = Regex.Match(text, @"DECLARE\s+(\w+)\s+CURSOR", RegexOptions.IgnoreCase);
+        if (cursorMatch.Success)
+        {
+            var updateMatch = Regex.Match(text, @"UPDATE\s+([\w\.\[\]]+)", RegexOptions.IgnoreCase);
+            var targetTable = updateMatch.Success ? updateMatch.Groups[1].Value : "dbo.TargetTable";
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "High",
+                Category             = "Performance",
+                Issue                = "CURSOR detected",
+                Recommendation       = "Cursors process rows one at a time and are extremely slow on large datasets. Replace with set-based operations: UPDATE/INSERT with a JOIN, or use a window function (ROW_NUMBER, LAG, LEAD) to process sequences.",
+                CodeSnippet          = SnippetAround(text, @"\bDECLARE\s+\w+\s+CURSOR\b"),
+                SuggestionCorrectCode = SuggestCursor(cursorMatch.Groups[1].Value, targetTable)
+            });
+        }
+
+        // ── NOT IN (SELECT) ───────────────────────────────────────────────
+        var notInMatch = Regex.Match(text,
+            @"(\w+)\s+NOT\s+IN\s*\(\s*SELECT\s+\S+\s+FROM\s+([\w\.\[\]]+)",
+            RegexOptions.IgnoreCase);
+        if (notInMatch.Success)
+        {
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "Medium",
+                Category             = "Query Pattern",
+                Issue                = "NOT IN (SELECT ...) detected",
+                Recommendation       = "NOT IN behaves unexpectedly when the subquery contains NULLs (returns no rows). Use NOT EXISTS instead — it is NULL-safe, often better optimized, and more clearly expresses intent.",
+                CodeSnippet          = SnippetAround(text, @"\bNOT\s+IN\s*\(\s*SELECT\b"),
+                SuggestionCorrectCode = SuggestNotIn(notInMatch.Groups[1].Value, notInMatch.Groups[2].Value)
+            });
+        }
+
+        // ── Correlated subquery ───────────────────────────────────────────
+        if (Regex.IsMatch(text,
+            @"\bSELECT\b[^;]*\(\s*SELECT\b[^)]+\bWHERE\b[^)]+\b\w+\.\w+\s*=\s*\w+\.\w+",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline))
+        {
+            var aggMatch   = Regex.Match(text, @"\(\s*SELECT\s+(SUM|COUNT|MAX|MIN|AVG)\s*\(([^)]+)\)\s+FROM\s+([\w\.\[\]]+)", RegexOptions.IgnoreCase);
+            var aggFn      = aggMatch.Success ? aggMatch.Groups[1].Value : "SUM";
+            var aggCol     = aggMatch.Success ? aggMatch.Groups[2].Value.Trim() : "amount";
+            var subTable   = aggMatch.Success ? aggMatch.Groups[3].Value : "dbo.DetailTable";
+            var outerMatch = Regex.Match(text, @"FROM\s+([\w\.\[\]]+)\s+\w+\s+WHERE", RegexOptions.IgnoreCase);
+            var outerTable = outerMatch.Success ? outerMatch.Groups[1].Value : "dbo.MainTable";
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "Medium",
+                Category             = "Query Pattern",
+                Issue                = "Possible correlated subquery in SELECT list (N+1 pattern)",
+                Recommendation       = "Correlated subqueries in the SELECT list execute once per outer row. Replace with a LEFT JOIN or a window function (e.g., SUM(...) OVER (PARTITION BY ...)).",
+                CodeSnippet          = null,
+                SuggestionCorrectCode = SuggestCorrelatedSubquery(aggFn, aggCol, outerTable, subTable)
+            });
+        }
+
+        // ── SELECT DISTINCT ───────────────────────────────────────────────
+        if (Regex.IsMatch(text, @"\bSELECT\s+DISTINCT\b", RegexOptions.IgnoreCase))
+        {
+            var colsMatch = Regex.Match(text, @"\bSELECT\s+DISTINCT\s+([\w\s,\.]+?)\s+FROM\s+([\w\.\[\]]+)", RegexOptions.IgnoreCase);
+            var cols      = colsMatch.Success ? colsMatch.Groups[1].Value.Trim() : "col1, col2";
+            var tbl       = colsMatch.Success ? colsMatch.Groups[2].Value.Trim() : "dbo.TableName";
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "Low",
+                Category             = "Query Pattern",
+                Issue                = "SELECT DISTINCT detected",
+                Recommendation       = "DISTINCT adds a sort/hash operation to remove duplicates. Investigate whether duplicates stem from a bad JOIN (e.g., missing a unique join key). If duplicates are expected, consider GROUP BY or EXISTS instead.",
+                CodeSnippet          = SnippetAround(text, @"\bSELECT\s+DISTINCT\b"),
+                SuggestionCorrectCode = SuggestDistinct(cols, tbl)
+            });
+        }
+
+        // ── Dynamic SQL concatenation ─────────────────────────────────────
+        var dynSqlMatch = Regex.Match(text, @"(@\w+)\s*\+\s*'[^']*'|'[^']*'\s*\+\s*(@\w+)", RegexOptions.IgnoreCase);
+        if (dynSqlMatch.Success)
+        {
+            var param = dynSqlMatch.Groups[1].Value.Length > 0
+                ? dynSqlMatch.Groups[1].Value
+                : dynSqlMatch.Groups[2].Value;
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "High",
+                Category             = "Security",
+                Issue                = "Dynamic SQL string concatenation detected",
+                Recommendation       = "Concatenating user input into SQL strings is a SQL injection risk. Use sp_executesql with strongly-typed parameters instead of string concatenation.",
+                CodeSnippet          = SnippetAround(text, @"@\w+\s*\+\s*'"),
+                SuggestionCorrectCode = SuggestDynamicSql(param)
+            });
+        }
+
+        // ── No schema prefix ──────────────────────────────────────────────
+        var fromNoSchema = Regex.Matches(text,
+            @"(?:FROM|JOIN)\s+(?!\[?(?:dbo|sys|INFORMATION_SCHEMA)\b)\[?(\w+)\]?\s+(?:WHERE|ON|SET|,|$|\s+\w+\s*$)",
+            RegexOptions.IgnoreCase | RegexOptions.Multiline);
+        if (fromNoSchema.Count > 0)
+        {
+            var tableName = fromNoSchema[0].Groups[1].Value;
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "Low",
+                Category             = "Performance",
+                Issue                = "Table referenced without schema prefix",
+                Recommendation       = "Always prefix table names with their schema (e.g., dbo.TableName). Without a schema prefix, SQL Server must resolve the object for each user, preventing plan reuse and adding overhead.",
+                CodeSnippet          = null,
+                SuggestionCorrectCode = SuggestSchemaPrefix(tableName)
+            });
+        }
+
+        // ── ORDER BY without TOP / OFFSET ─────────────────────────────────
+        var orderByMatch = Regex.Match(text,
+            @"\bORDER\s+BY\s+([\w\.\[\], ]+?)(?:\s*;|\s*$|\s+(?:FOR|UNION|EXCEPT|INTERSECT))",
+            RegexOptions.IgnoreCase | RegexOptions.Multiline);
+        if (orderByMatch.Success
+            && !Regex.IsMatch(text, @"\bTOP\b|\bOFFSET\b|\bFETCH\b", RegexOptions.IgnoreCase))
+        {
+            issues.Add(new SpOptimizationIssue
+            {
+                Severity             = "Low",
+                Category             = "Performance",
+                Issue                = "ORDER BY without TOP / OFFSET FETCH",
+                Recommendation       = "Sorting without limiting rows forces the engine to sort the entire result set. If sorting is only needed for presentation, move it to the application layer. If a specific order is required, ensure the query has a matching index.",
+                CodeSnippet          = SnippetAround(text, @"\bORDER\s+BY\b"),
+                SuggestionCorrectCode = SuggestOrderBy(orderByMatch.Groups[1].Value.Trim())
+            });
+        }
+
+        return issues;
+    }
+
+    // ── Suggestion builders ────────────────────────────────────────────────
+
+    private static string SuggestSelectStar(string table) =>
+        $"""
+        -- Replace SELECT * with an explicit column list for {table}:
+        SELECT col1, col2, col3          -- list only the columns you actually need
+        FROM   {table}
+        WHERE  ...;
+        """;
+
+    private static string SuggestNolock(string? table)
+    {
+        var tbl = table ?? "dbo.YourTable";
+        return
+            $"""
+            -- Enable RCSI on the database once (run as DBA, not per query):
+            ALTER DATABASE CURRENT SET READ_COMMITTED_SNAPSHOT ON;
+
+            -- Then remove WITH (NOLOCK) — reads are non-blocking under RCSI:
+            SELECT col1, col2
+            FROM   {tbl}       -- no WITH (NOLOCK) needed
+            WHERE  ...;
+            """;
+    }
+
+    private static string SuggestNonSargable(string fn, string? snippet)
+    {
+        // Extract the actual column name from the matched snippet.
+        // CONVERT(type, col) — column is the 2nd argument.
+        // All other functions — column is the 1st argument.
+        string col = "col";
+        if (snippet is not null)
+        {
+            var argPattern = fn.Equals("CONVERT", StringComparison.OrdinalIgnoreCase)
+                ? @"\bCONVERT\s*\([^,]+,\s*([\w\.\[\]]+)"
+                : $@"\b{fn}\s*\(\s*([\w\.\[\]]+)";
+            var m = Regex.Match(snippet, argPattern, RegexOptions.IgnoreCase);
+            if (m.Success) col = m.Groups[1].Value;
+        }
+
+        return fn.ToUpperInvariant() switch
+        {
+            "YEAR" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE YEAR({col}) = @year
+
+                -- After (sargable date range — index on {col} can be used):
+                WHERE {col} >= DATEFROMPARTS(@year, 1, 1)
+                  AND {col} <  DATEFROMPARTS(@year + 1, 1, 1)
+                """,
+
+            "MONTH" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE MONTH({col}) = @month
+
+                -- After (sargable range — also supply @year to keep it tight):
+                WHERE {col} >= DATEFROMPARTS(@year, @month, 1)
+                  AND {col} <  DATEADD(MONTH, 1, DATEFROMPARTS(@year, @month, 1))
+                """,
+
+            "DAY" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE DAY({col}) = @day
+
+                -- After (sargable range):
+                WHERE {col} >= DATEFROMPARTS(@year, @month, @day)
+                  AND {col} <  DATEADD(DAY, 1, DATEFROMPARTS(@year, @month, @day))
+                """,
+
+            "DATEPART" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE DATEPART(HOUR, {col}) = @hour
+
+                -- After (sargable — shift the constant, leave {col} bare):
+                WHERE {col} >= DATEADD(HOUR, @hour,     CAST(CAST({col} AS date) AS datetime2))
+                  AND {col} <  DATEADD(HOUR, @hour + 1, CAST(CAST({col} AS date) AS datetime2))
+                """,
+
+            "CONVERT" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE CONVERT(DATE, {col}) = @date
+
+                -- After (sargable — cast the constant, keep {col} bare):
+                WHERE {col} >= @date
+                  AND {col} <  DATEADD(DAY, 1, @date)
+                """,
+
+            "CAST" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE CAST({col} AS <target_type>) = @value
+
+                -- After (cast the parameter instead of the column):
+                WHERE {col} = CAST(@value AS <original_type_of_{col}>)
+                """,
+
+            "ISNULL" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE ISNULL({col}, 0) = @value
+
+                -- After (sargable OR-rewrite):
+                WHERE ({col} = @value OR ({col} IS NULL AND @value = 0))
+                """,
+
+            "COALESCE" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE COALESCE({col}, fallback_col) = @value
+
+                -- After (sargable OR-rewrite):
+                WHERE ({col} = @value OR ({col} IS NULL AND fallback_col = @value))
+                """,
+
+            "LTRIM" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE LTRIM({col}) = @value
+
+                -- One-time data fix so the column stays clean:
+                UPDATE dbo.YourTable SET {col} = LTRIM({col}) WHERE {col} <> LTRIM({col});
+                ALTER  TABLE dbo.YourTable ADD CONSTRAINT CK_{col}_NoLeadingSpace
+                    CHECK ({col} = LTRIM({col}));
+
+                -- After the fix, compare the bare column:
+                WHERE {col} = @value
+                """,
+
+            "RTRIM" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE RTRIM({col}) = @value
+
+                -- One-time data fix so the column stays clean:
+                UPDATE dbo.YourTable SET {col} = RTRIM({col}) WHERE {col} <> RTRIM({col});
+                ALTER  TABLE dbo.YourTable ADD CONSTRAINT CK_{col}_NoTrailingSpace
+                    CHECK ({col} = RTRIM({col}));
+
+                -- After the fix, compare the bare column:
+                WHERE {col} = @value
+                """,
+
+            "UPPER" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE UPPER({col}) = UPPER(@value)
+
+                -- Option 1: change {col} to a case-insensitive collation (one-time DBA step):
+                ALTER TABLE dbo.YourTable
+                    ALTER COLUMN {col} NVARCHAR(256) COLLATE Latin1_General_CI_AS NOT NULL;
+                -- Then:
+                WHERE {col} = @value
+
+                -- Option 2: normalise {col} to lower-case at insert/update time.
+                """,
+
+            "LOWER" =>
+                $"""
+                -- Before (non-sargable):
+                WHERE LOWER({col}) = LOWER(@value)
+
+                -- Option 1: change {col} to a case-insensitive collation (one-time DBA step):
+                ALTER TABLE dbo.YourTable
+                    ALTER COLUMN {col} NVARCHAR(256) COLLATE Latin1_General_CI_AS NOT NULL;
+                -- Then:
+                WHERE {col} = @value
+
+                -- Option 2: normalise {col} to lower-case at insert/update time.
+                """,
+
+            _ =>
+                $"""
+                -- Remove the {fn}() wrapper so SQL Server can use the index on {col}:
+                WHERE {col} = @value     -- bare column comparison
+                """
+        };
+    }
+
+    private static string SuggestLike(string col) =>
+        $"""
+        -- Before (non-sargable — full scan):
+        WHERE {col} LIKE '%' + @search + '%'
+
+        -- Option 1: trailing wildcard only (uses index seek on {col}):
+        WHERE {col} LIKE @prefix + '%'
+
+        -- Option 2: Full-Text search (arbitrary substring, requires FT index on {col}):
+        WHERE CONTAINS({col}, @search)
+        """;
+
+    private static string SuggestCursor(string cursorName, string targetTable) =>
+        $"""
+        -- Remove cursor {cursorName} — replace with a set-based UPDATE:
+        UPDATE t
+        SET    t.col = src.new_value
+        FROM   {targetTable}  t
+        JOIN   dbo.SourceTable src ON t.id = src.id
+        WHERE  ...;
+
+        -- Or use a window function for ordered / sequential logic:
+        SELECT id,
+               col,
+               LAG(col)  OVER (PARTITION BY group_col ORDER BY seq_col) AS prev_col,
+               LEAD(col) OVER (PARTITION BY group_col ORDER BY seq_col) AS next_col
+        FROM   {targetTable};
+        """;
+
+    private static string SuggestNotIn(string col, string subTable) =>
+        $"""
+        -- Before (NULL-unsafe):
+        WHERE {col} NOT IN (SELECT fk FROM {subTable})
+
+        -- After (NULL-safe NOT EXISTS):
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM   {subTable} o
+            WHERE  o.fk = t.{col}
+        )
+        """;
+
+    private static string SuggestCorrelatedSubquery(string aggFn, string aggCol, string outerTable, string subTable) =>
+        $"""
+        -- Replace correlated subquery with a LEFT JOIN aggregate:
+        SELECT t.id,
+               t.col,
+               agg.result
+        FROM   {outerTable} t
+        LEFT JOIN (
+            SELECT fk_col,
+                   {aggFn}({aggCol}) AS result
+            FROM   {subTable}
+            GROUP  BY fk_col
+        ) agg ON agg.fk_col = t.id;
+
+        -- Or use a window function if aggregating over the same rowset:
+        SELECT id, col,
+               {aggFn}({aggCol}) OVER (PARTITION BY group_col) AS result
+        FROM   {subTable};
+        """;
+
+    private static string SuggestDistinct(string cols, string table) =>
+        $"""
+        -- Before: SELECT DISTINCT {cols} FROM {table}
+
+        -- Option 1: fix the JOIN so duplicates don't arise
+        SELECT {cols}
+        FROM   {table} t
+        JOIN   dbo.OtherTable o ON o.fk = t.pk AND o.is_active = 1;  -- tighten join key
+
+        -- Option 2: use EXISTS (when you only need to check existence)
+        SELECT {cols}
+        FROM   {table} t
+        WHERE  EXISTS (SELECT 1 FROM dbo.OtherTable o WHERE o.fk = t.pk);
+
+        -- Option 3: GROUP BY (when duplicates are intentional)
+        SELECT {cols}, COUNT(*) AS occurrences
+        FROM   {table}
+        GROUP  BY {cols};
+        """;
+
+    private static string SuggestDynamicSql(string param) =>
+        $"""
+        -- Before (SQL injection risk):
+        SET @sql = N'SELECT ... WHERE col = ' + {param};
+        EXEC (@sql);
+
+        -- After (safe — pass {param} as a typed sp_executesql parameter):
+        DECLARE @sql NVARCHAR(MAX) =
+            N'SELECT col1, col2 FROM dbo.TableName WHERE col = @p';
+
+        EXEC sp_executesql @sql,
+                           N'@p NVARCHAR(256)',   -- match the actual data type of col
+                           @p = {param};
+        """;
+
+    private static string SuggestSchemaPrefix(string table) =>
+        $"""
+        -- Before (no schema — SQL Server must resolve per user, plan cache misses):
+        FROM {table}
+
+        -- After (explicit schema prefix — stable plan reuse):
+        FROM dbo.{table}
+
+        -- Apply dbo. (or the correct schema) to every table reference in this SP.
+        """;
+
+    private static string SuggestOrderBy(string orderCols) =>
+        $"""
+        -- Before: ORDER BY {orderCols}  (sorts entire result set, no row limit)
+
+        -- Option 1: limit rows with TOP:
+        SELECT TOP (100) col1, col2
+        FROM   dbo.TableName
+        ORDER  BY {orderCols};
+
+        -- Option 2: paginate with OFFSET / FETCH:
+        SELECT col1, col2
+        FROM   dbo.TableName
+        ORDER  BY {orderCols}
+        OFFSET  (@pageNumber - 1) * @pageSize ROWS
+        FETCH NEXT @pageSize ROWS ONLY;
+
+        -- Option 3: remove ORDER BY and let the application layer sort.
+        """;
+
+    // ── Non-sargable function table ────────────────────────────────────────
+
+    private static readonly (string Function, string Recommendation)[] NonSargableFunctions =
+    [
+        ("YEAR",
+            "YEAR(col) = @year prevents index seeks. Replace with a range: " +
+            "WHERE col >= DATEFROMPARTS(@year, 1, 1) AND col < DATEFROMPARTS(@year + 1, 1, 1)."),
+        ("MONTH",
+            "MONTH(col) = @m prevents index seeks. Replace with a range: " +
+            "WHERE col >= DATEFROMPARTS(@year, @m, 1) AND col < DATEADD(MONTH, 1, DATEFROMPARTS(@year, @m, 1))."),
+        ("DAY",
+            "DAY(col) = @d prevents index seeks. Filter on a full date range instead of extracting the day component."),
+        ("DATEPART",
+            "DATEPART(..., col) prevents index seeks. Replace with an explicit date range predicate that does not wrap the indexed column."),
+        ("CONVERT",
+            "CONVERT(type, col) in WHERE prevents index seeks. " +
+            "Store the column in the target type, use a persisted computed column, or restructure the filter so the column is bare."),
+        ("CAST",
+            "CAST(col AS type) in WHERE prevents index seeks. " +
+            "Store the column in the target type, use a persisted computed column, or cast the constant instead: WHERE col = CAST(@param AS original_type)."),
+        ("ISNULL",
+            "ISNULL(col, replacement) prevents index seeks. " +
+            "Rewrite as: WHERE (col = @value OR (col IS NULL AND @value = replacement)) or store a sentinel value in the column to avoid NULLs."),
+        ("COALESCE",
+            "COALESCE(col, ...) prevents index seeks. " +
+            "Rewrite as separate OR predicates or restructure to keep the indexed column bare on one side of the comparison."),
+        ("LTRIM",
+            "LTRIM(col) prevents index seeks. Fix leading spaces at data-entry time rather than at query time. " +
+            "Alternatively, use a full-text index with CONTAINS/FREETEXT for pattern searches."),
+        ("RTRIM",
+            "RTRIM(col) prevents index seeks. Fix trailing spaces at data-entry time rather than at query time. " +
+            "Consider using CHAR/VARCHAR with exact length or a CHECK constraint to keep data clean."),
+        ("UPPER",
+            "UPPER(col) prevents index seeks. Use a case-insensitive collation (e.g., Latin1_General_CI_AS) on the column " +
+            "or store values in a normalised case so the column can be compared directly without wrapping."),
+        ("LOWER",
+            "LOWER(col) prevents index seeks. Use a case-insensitive collation (e.g., Latin1_General_CI_AS) on the column " +
+            "or store values in a normalised case so the column can be compared directly without wrapping."),
+    ];
+
+    // ── Utilities ──────────────────────────────────────────────────────────
+
+    private static string? SnippetAround(string text, string pattern)
+    {
+        var m = Regex.Match(text, pattern, RegexOptions.IgnoreCase);
+        if (!m.Success) return null;
+
+        int start = Math.Max(0, m.Index - 60);
+        int end   = Math.Min(text.Length, m.Index + m.Length + 80);
+        var raw   = text[start..end].Trim();
+
+        return Regex.Replace(raw, @"\s+", " ");
+    }
+}
