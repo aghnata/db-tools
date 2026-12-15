@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using db_tools_be.Exceptions;
 using db_tools_be.Interfaces;
 using db_tools_be.Models;
@@ -75,6 +76,7 @@ public sealed class ReadTableService : IReadTableService
         result.HasComputedColumns  = result.Columns.Any(c => c.IsComputed);
         result.HasTriggers         = result.Triggers.Count > 0;
         result.HasCheckConstraints = result.Constraints.Any(c => c.Type == "CHECK");
+        result.InsertProcedures    = await GetInsertProceduresAsync(conn, fullName, schema, name);
 
         result.GeneratedSummary = BuildSummary(result);
 
@@ -467,6 +469,63 @@ public sealed class ReadTableService : IReadTableService
         }
 
         return results;
+    }
+
+    private static async Task<List<TableRelatedObject>> GetInsertProceduresAsync(
+        SqlConnection conn, string fullName, string schema, string tableName)
+    {
+        const string sql = """
+            SELECT s.name, o.name, sm.definition
+            FROM sys.objects o
+            JOIN sys.schemas s ON o.schema_id = s.schema_id
+            JOIN sys.sql_modules sm ON o.object_id = sm.object_id
+            WHERE o.type = 'P'
+              AND sm.definition IS NOT NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM sys.sql_expression_dependencies d
+                  WHERE d.referencing_id = o.object_id
+                    AND d.referenced_id = OBJECT_ID(@tableName)
+              )
+            ORDER BY s.name, o.name
+            """;
+
+        var procedures = new List<TableRelatedObject>();
+        await using var cmd = new SqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("@tableName", fullName);
+
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            var definition = reader.GetString(2);
+            if (!InsertsIntoTable(definition, schema, tableName))
+                continue;
+
+            procedures.Add(new TableRelatedObject
+            {
+                SchemaName = reader.GetString(0),
+                ObjectName = reader.GetString(1),
+                ObjectType = "SQL_STORED_PROCEDURE",
+            });
+        }
+
+        return procedures;
+    }
+
+    private static bool InsertsIntoTable(string definition, string schema, string tableName)
+    {
+        var body = Regex.Replace(definition, @"/\*[\s\S]*?\*/|--[^\r\n]*", " ");
+        var escapedSchema = Regex.Escape(schema);
+        var escapedTable = Regex.Escape(tableName);
+        var qualifiedTarget =
+            $@"(?<![\w#])(?:\[{escapedSchema}\]|{escapedSchema})\s*\.\s*(?:\[{escapedTable}\]|{escapedTable})(?![\w])";
+        var unqualifiedTarget =
+            $@"(?<![\w#\.])(?:\[{escapedTable}\]|{escapedTable})(?![\w\.])";
+
+        return Regex.IsMatch(
+            body,
+            $@"\bINSERT\s+(?:INTO\s+)?(?:{qualifiedTarget}|{unqualifiedTarget})",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

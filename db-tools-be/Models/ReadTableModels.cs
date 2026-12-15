@@ -86,6 +86,7 @@ public class ReadTableResult
     public List<TableTriggerInfo>    Triggers       { get; set; } = new();
     public TableStats?               Stats          { get; set; }
     public List<TableRelatedObject>  RelatedObjects { get; set; } = new();
+    public List<TableRelatedObject>  InsertProcedures { get; set; } = new();
 
     public bool HasIdentityColumn   { get; set; }
     public bool HasComputedColumns  { get; set; }

@@ -74,6 +74,7 @@ export interface ReadTableResult {
   triggers: TableTriggerInfo[];
   stats?: TableStats;
   relatedObjects: TableRelatedObject[];
+  insertProcedures: TableRelatedObject[];
   hasIdentityColumn: boolean;
   hasComputedColumns: boolean;
   hasTriggers: boolean;

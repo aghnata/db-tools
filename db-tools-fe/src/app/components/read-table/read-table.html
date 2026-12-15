@@ -313,5 +313,25 @@
       </div>
     }
 
+    <section class="section">
+      <h3 class="section-title">&#10133; Stored Procedures Inserting Into This Table ({{ r.insertProcedures.length }})</h3>
+      @if (r.insertProcedures.length === 0) {
+        <p class="rel-empty">No stored procedures with a detected INSERT into this table were found.</p>
+      } @else {
+        <div class="rel-obj-list">
+          @for (obj of r.insertProcedures; track obj.schemaName + '.' + obj.objectName) {
+            <div class="rel-obj-row">
+              <span class="rel-type-badge"
+                [style.color]="typeColor(obj.objectType)"
+                [style.background]="typeBg(obj.objectType)">{{ friendlyType(obj.objectType) }}</span>
+              <span class="rel-obj-name">
+                @if (obj.schemaName) { <span class="rel-schema">{{ obj.schemaName }}.</span> }{{ obj.objectName }}
+              </span>
+            </div>
+          }
+        </div>
+      }
+    </section>
+
   }
 </div>
