@@ -76,7 +76,7 @@ public sealed class ReadTableService : IReadTableService
         result.HasComputedColumns  = result.Columns.Any(c => c.IsComputed);
         result.HasTriggers         = result.Triggers.Count > 0;
         result.HasCheckConstraints = result.Constraints.Any(c => c.Type == "CHECK");
-        var (insertProcedures, updateProcedures) = await GetWriteProceduresAsync(conn, fullName, schema, name);
+        var (insertProcedures, updateProcedures) = await GetWriteProceduresAsync(conn, schema, name);
         result.InsertProcedures = insertProcedures;
         result.UpdateProcedures = updateProcedures;
 
@@ -474,7 +474,7 @@ public sealed class ReadTableService : IReadTableService
     }
 
     private static async Task<(List<TableRelatedObject> Inserts, List<TableRelatedObject> Updates)> GetWriteProceduresAsync(
-        SqlConnection conn, string fullName, string schema, string tableName)
+        SqlConnection conn, string schema, string tableName)
     {
         const string sql = """
             SELECT s.name, o.name, sm.definition
@@ -483,19 +483,14 @@ public sealed class ReadTableService : IReadTableService
             JOIN sys.sql_modules sm ON o.object_id = sm.object_id
             WHERE o.type = 'P'
               AND sm.definition IS NOT NULL
-              AND EXISTS (
-                  SELECT 1
-                  FROM sys.sql_expression_dependencies d
-                  WHERE d.referencing_id = o.object_id
-                    AND d.referenced_id = OBJECT_ID(@tableName)
-              )
+              AND CHARINDEX(UPPER(@table), UPPER(sm.definition)) > 0
             ORDER BY s.name, o.name
             """;
 
         var inserts = new List<TableRelatedObject>();
         var updates = new List<TableRelatedObject>();
         await using var cmd = new SqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("@tableName", fullName);
+        cmd.Parameters.AddWithValue("@table", tableName);
 
         await using var reader = await cmd.ExecuteReaderAsync();
         while (await reader.ReadAsync())
@@ -517,13 +512,17 @@ public sealed class ReadTableService : IReadTableService
         return (inserts, updates);
     }
 
-    private static bool UsesTableOperation(string definition, string schema, string tableName, string operation)
+    private static bool UsesTableOperation(
+        string definition, string schema, string tableName, string operation)
     {
         var body = Regex.Replace(definition, @"/\*[\s\S]*?\*/|--[^\r\n]*", " ");
         var escapedSchema = Regex.Escape(schema);
         var escapedTable = Regex.Escape(tableName);
+        const string databasePrefix = @"(?:\[[^\]]+\]|[\w@$#]+)\s*\.\s*";
+        var schemaAndTable =
+            $@"(?:\[{escapedSchema}\]|{escapedSchema})\s*\.\s*(?:\[{escapedTable}\]|{escapedTable})";
         var qualifiedTarget =
-            $@"(?<![\w#])(?:\[{escapedSchema}\]|{escapedSchema})\s*\.\s*(?:\[{escapedTable}\]|{escapedTable})(?![\w])";
+            $@"(?:(?<![\w#\.]){schemaAndTable}|(?<![\w#]){databasePrefix}{schemaAndTable})(?![\w])";
         var unqualifiedTarget =
             $@"(?<![\w#\.])(?:\[{escapedTable}\]|{escapedTable})(?![\w\.])";
         var operationPattern = operation switch
