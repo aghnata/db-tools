@@ -76,7 +76,9 @@ public sealed class ReadTableService : IReadTableService
         result.HasComputedColumns  = result.Columns.Any(c => c.IsComputed);
         result.HasTriggers         = result.Triggers.Count > 0;
         result.HasCheckConstraints = result.Constraints.Any(c => c.Type == "CHECK");
-        result.InsertProcedures    = await GetInsertProceduresAsync(conn, fullName, schema, name);
+        var (insertProcedures, updateProcedures) = await GetWriteProceduresAsync(conn, fullName, schema, name);
+        result.InsertProcedures = insertProcedures;
+        result.UpdateProcedures = updateProcedures;
 
         result.GeneratedSummary = BuildSummary(result);
 
@@ -471,7 +473,7 @@ public sealed class ReadTableService : IReadTableService
         return results;
     }
 
-    private static async Task<List<TableRelatedObject>> GetInsertProceduresAsync(
+    private static async Task<(List<TableRelatedObject> Inserts, List<TableRelatedObject> Updates)> GetWriteProceduresAsync(
         SqlConnection conn, string fullName, string schema, string tableName)
     {
         const string sql = """
@@ -490,7 +492,8 @@ public sealed class ReadTableService : IReadTableService
             ORDER BY s.name, o.name
             """;
 
-        var procedures = new List<TableRelatedObject>();
+        var inserts = new List<TableRelatedObject>();
+        var updates = new List<TableRelatedObject>();
         await using var cmd = new SqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("@tableName", fullName);
 
@@ -498,21 +501,23 @@ public sealed class ReadTableService : IReadTableService
         while (await reader.ReadAsync())
         {
             var definition = reader.GetString(2);
-            if (!InsertsIntoTable(definition, schema, tableName))
-                continue;
-
-            procedures.Add(new TableRelatedObject
+            var procedure = new TableRelatedObject
             {
                 SchemaName = reader.GetString(0),
                 ObjectName = reader.GetString(1),
                 ObjectType = "SQL_STORED_PROCEDURE",
-            });
+            };
+
+            if (UsesTableOperation(definition, schema, tableName, "INSERT"))
+                inserts.Add(procedure);
+            if (UsesTableOperation(definition, schema, tableName, "UPDATE"))
+                updates.Add(procedure);
         }
 
-        return procedures;
+        return (inserts, updates);
     }
 
-    private static bool InsertsIntoTable(string definition, string schema, string tableName)
+    private static bool UsesTableOperation(string definition, string schema, string tableName, string operation)
     {
         var body = Regex.Replace(definition, @"/\*[\s\S]*?\*/|--[^\r\n]*", " ");
         var escapedSchema = Regex.Escape(schema);
@@ -521,10 +526,16 @@ public sealed class ReadTableService : IReadTableService
             $@"(?<![\w#])(?:\[{escapedSchema}\]|{escapedSchema})\s*\.\s*(?:\[{escapedTable}\]|{escapedTable})(?![\w])";
         var unqualifiedTarget =
             $@"(?<![\w#\.])(?:\[{escapedTable}\]|{escapedTable})(?![\w\.])";
+        var operationPattern = operation switch
+        {
+            "INSERT" => @"INSERT\s+(?:INTO\s+)?",
+            "UPDATE" => @"UPDATE\s+",
+            _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, "Unsupported table operation.")
+        };
 
         return Regex.IsMatch(
             body,
-            $@"\bINSERT\s+(?:INTO\s+)?(?:{qualifiedTarget}|{unqualifiedTarget})",
+            $@"\b{operationPattern}(?:{qualifiedTarget}|{unqualifiedTarget})",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 

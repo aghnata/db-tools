@@ -333,5 +333,25 @@
       }
     </section>
 
+    <section class="section">
+      <h3 class="section-title">&#9998; Stored Procedures Updating This Table ({{ r.updateProcedures.length }})</h3>
+      @if (r.updateProcedures.length === 0) {
+        <p class="rel-empty">No stored procedures with a detected UPDATE on this table were found.</p>
+      } @else {
+        <div class="rel-obj-list">
+          @for (obj of r.updateProcedures; track obj.schemaName + '.' + obj.objectName) {
+            <div class="rel-obj-row">
+              <span class="rel-type-badge"
+                [style.color]="typeColor(obj.objectType)"
+                [style.background]="typeBg(obj.objectType)">{{ friendlyType(obj.objectType) }}</span>
+              <span class="rel-obj-name">
+                @if (obj.schemaName) { <span class="rel-schema">{{ obj.schemaName }}.</span> }{{ obj.objectName }}
+              </span>
+            </div>
+          }
+        </div>
+      }
+    </section>
+
   }
 </div>

@@ -87,6 +87,7 @@ public class ReadTableResult
     public TableStats?               Stats          { get; set; }
     public List<TableRelatedObject>  RelatedObjects { get; set; } = new();
     public List<TableRelatedObject>  InsertProcedures { get; set; } = new();
+    public List<TableRelatedObject>  UpdateProcedures { get; set; } = new();
 
     public bool HasIdentityColumn   { get; set; }
     public bool HasComputedColumns  { get; set; }
