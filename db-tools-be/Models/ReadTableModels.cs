@@ -71,6 +71,7 @@ public class TableRelatedObject
     public string SchemaName { get; set; } = string.Empty;
     public string ObjectName { get; set; } = string.Empty;
     public string ObjectType { get; set; } = string.Empty; // SQL Server type_desc
+    public string DatabaseName { get; set; } = string.Empty; // set only when found via another connection
 }
 
 public class ReadTableResult

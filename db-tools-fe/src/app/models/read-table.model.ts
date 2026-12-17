@@ -61,6 +61,7 @@ export interface TableRelatedObject {
   schemaName: string;
   objectName: string;
   objectType: string;  // SQL Server type_desc
+  databaseName?: string; // set only when found via another connection
 }
 
 export interface ReadTableResult {

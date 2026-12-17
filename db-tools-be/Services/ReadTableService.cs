@@ -76,9 +76,34 @@ public sealed class ReadTableService : IReadTableService
         result.HasComputedColumns  = result.Columns.Any(c => c.IsComputed);
         result.HasTriggers         = result.Triggers.Count > 0;
         result.HasCheckConstraints = result.Constraints.Any(c => c.Type == "CHECK");
-        var (insertProcedures, updateProcedures) = await GetWriteProceduresAsync(conn, schema, name);
+        var (insertProcedures, updateProcedures) = await GetWriteProceduresAsync(conn, schema, name, null);
         result.InsertProcedures = insertProcedures;
         result.UpdateProcedures = updateProcedures;
+
+        // Other connections may reference this table through a database-qualified name.
+        foreach (var key in _connectionFactory.GetConnectionKeys())
+        {
+            if (string.Equals(key, request.ConnectionKey, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            try
+            {
+                await using var other = _connectionFactory.Create(key);
+                await other.OpenAsync();
+                if (string.Equals(other.DataSource, conn.DataSource, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(other.Database, conn.Database, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var (otherInserts, otherUpdates) =
+                    await GetWriteProceduresAsync(other, schema, name, conn.Database);
+                result.InsertProcedures.AddRange(otherInserts);
+                result.UpdateProcedures.AddRange(otherUpdates);
+            }
+            catch (Exception ex) when (ex is SqlException or InvalidOperationException or ArgumentException)
+            {
+                // An unreachable or misconfigured connection must not break the table read.
+            }
+        }
 
         result.GeneratedSummary = BuildSummary(result);
 
@@ -474,7 +499,7 @@ public sealed class ReadTableService : IReadTableService
     }
 
     private static async Task<(List<TableRelatedObject> Inserts, List<TableRelatedObject> Updates)> GetWriteProceduresAsync(
-        SqlConnection conn, string schema, string tableName)
+        SqlConnection conn, string schema, string tableName, string? requiredDatabase)
     {
         const string sql = """
             SELECT s.name, o.name, sm.definition
@@ -501,11 +526,12 @@ public sealed class ReadTableService : IReadTableService
                 SchemaName = reader.GetString(0),
                 ObjectName = reader.GetString(1),
                 ObjectType = "SQL_STORED_PROCEDURE",
+                DatabaseName = requiredDatabase == null ? string.Empty : conn.Database,
             };
 
-            if (UsesTableOperation(definition, schema, tableName, "INSERT"))
+            if (UsesTableOperation(definition, schema, tableName, "INSERT", requiredDatabase))
                 inserts.Add(procedure);
-            if (UsesTableOperation(definition, schema, tableName, "UPDATE"))
+            if (UsesTableOperation(definition, schema, tableName, "UPDATE", requiredDatabase))
                 updates.Add(procedure);
         }
 
@@ -513,18 +539,23 @@ public sealed class ReadTableService : IReadTableService
     }
 
     private static bool UsesTableOperation(
-        string definition, string schema, string tableName, string operation)
+        string definition, string schema, string tableName, string operation,
+        string? requiredDatabase = null)
     {
         var body = Regex.Replace(definition, @"/\*[\s\S]*?\*/|--[^\r\n]*", " ");
         var escapedSchema = Regex.Escape(schema);
         var escapedTable = Regex.Escape(tableName);
-        const string databasePrefix = @"(?:\[[^\]]+\]|[\w@$#]+)\s*\.\s*";
+        var databasePrefix = requiredDatabase == null
+            ? @"(?:\[[^\]]+\]|[\w@$#]+)\s*\.\s*"
+            : $@"(?:\[{Regex.Escape(requiredDatabase)}\]|{Regex.Escape(requiredDatabase)})\s*\.\s*";
         var schemaAndTable =
             $@"(?:\[{escapedSchema}\]|{escapedSchema})\s*\.\s*(?:\[{escapedTable}\]|{escapedTable})";
-        var qualifiedTarget =
-            $@"(?:(?<![\w#\.]){schemaAndTable}|(?<![\w#]){databasePrefix}{schemaAndTable})(?![\w])";
-        var unqualifiedTarget =
-            $@"(?<![\w#\.])(?:\[{escapedTable}\]|{escapedTable})(?![\w\.])";
+        var qualifiedTarget = requiredDatabase == null
+            ? $@"(?:(?<![\w#\.]){schemaAndTable}|(?<![\w#]){databasePrefix}{schemaAndTable})(?![\w])"
+            : $@"(?<![\w#]){databasePrefix}{schemaAndTable}(?![\w])";
+        var unqualifiedTarget = requiredDatabase == null
+            ? $@"(?<![\w#\.])(?:\[{escapedTable}\]|{escapedTable})(?![\w\.])"
+            : "(?!)";
         var operationPattern = operation switch
         {
             "INSERT" => @"INSERT\s+(?:INTO\s+)?",

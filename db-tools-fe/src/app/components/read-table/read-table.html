@@ -319,12 +319,13 @@
         <p class="rel-empty">No stored procedures with a detected INSERT into this table were found.</p>
       } @else {
         <div class="rel-obj-list">
-          @for (obj of r.insertProcedures; track obj.schemaName + '.' + obj.objectName) {
+          @for (obj of r.insertProcedures; track obj.databaseName + '.' + obj.schemaName + '.' + obj.objectName) {
             <div class="rel-obj-row">
               <span class="rel-type-badge"
                 [style.color]="typeColor(obj.objectType)"
                 [style.background]="typeBg(obj.objectType)">{{ friendlyType(obj.objectType) }}</span>
               <span class="rel-obj-name">
+                @if (obj.databaseName) { <span class="rel-schema">{{ obj.databaseName }}.</span> }
                 @if (obj.schemaName) { <span class="rel-schema">{{ obj.schemaName }}.</span> }{{ obj.objectName }}
               </span>
             </div>
@@ -339,12 +340,13 @@
         <p class="rel-empty">No stored procedures with a detected UPDATE on this table were found.</p>
       } @else {
         <div class="rel-obj-list">
-          @for (obj of r.updateProcedures; track obj.schemaName + '.' + obj.objectName) {
+          @for (obj of r.updateProcedures; track obj.databaseName + '.' + obj.schemaName + '.' + obj.objectName) {
             <div class="rel-obj-row">
               <span class="rel-type-badge"
                 [style.color]="typeColor(obj.objectType)"
                 [style.background]="typeBg(obj.objectType)">{{ friendlyType(obj.objectType) }}</span>
               <span class="rel-obj-name">
+                @if (obj.databaseName) { <span class="rel-schema">{{ obj.databaseName }}.</span> }
                 @if (obj.schemaName) { <span class="rel-schema">{{ obj.schemaName }}.</span> }{{ obj.objectName }}
               </span>
             </div>
