@@ -10,10 +10,12 @@ namespace db_tools_be.Services;
 public sealed class ReadTableService : IReadTableService
 {
     private readonly IDbConnectionFactory _connectionFactory;
+    private readonly ILogger<ReadTableService> _logger;
 
-    public ReadTableService(IDbConnectionFactory connectionFactory)
+    public ReadTableService(IDbConnectionFactory connectionFactory, ILogger<ReadTableService> logger)
     {
         _connectionFactory = connectionFactory;
+        _logger = logger;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -70,7 +72,7 @@ public sealed class ReadTableService : IReadTableService
         result.Constraints    = await GetConstraintsAsync(conn, fullName);
         result.Triggers       = await GetTriggersAsync(conn, fullName);
         result.Stats          = await GetTableStatsAsync(conn, fullName);
-        result.RelatedObjects = await GetRelatedObjectsAsync(conn, fullName);
+        result.RelatedObjects = await GetRelatedObjectsAsync(conn, fullName, schema, name);
 
         result.HasIdentityColumn   = result.Columns.Any(c => c.IsIdentity);
         result.HasComputedColumns  = result.Columns.Any(c => c.IsComputed);
@@ -79,6 +81,10 @@ public sealed class ReadTableService : IReadTableService
         var (insertProcedures, updateProcedures) = await GetWriteProceduresAsync(conn, schema, name, null);
         result.InsertProcedures = insertProcedures;
         result.UpdateProcedures = updateProcedures;
+
+        await using var serverCommand = new SqlCommand("SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ServerName'))", conn);
+        var targetServer = (string?)await serverCommand.ExecuteScalarAsync()
+            ?? throw new InvalidOperationException("Could not determine the selected database server name.");
 
         // Other connections may reference this table through a database-qualified name.
         foreach (var key in _connectionFactory.GetConnectionKeys())
@@ -94,20 +100,43 @@ public sealed class ReadTableService : IReadTableService
                     && string.Equals(other.Database, conn.Database, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                var (otherInserts, otherUpdates) =
-                    await GetWriteProceduresAsync(other, schema, name, conn.Database);
-                result.InsertProcedures.AddRange(otherInserts);
-                result.UpdateProcedures.AddRange(otherUpdates);
+                try
+                {
+                    var (otherInserts, otherUpdates) =
+                        await GetWriteProceduresAsync(other, schema, name, conn.Database);
+                    result.InsertProcedures.AddRange(otherInserts);
+                    result.UpdateProcedures.AddRange(otherUpdates);
+                }
+                catch (SqlException ex)
+                {
+                    WarnConnectionSearch(result, key, "write procedures", ex);
+                }
+
+                try
+                {
+                    result.RelatedObjects.AddRange(await GetCrossDatabaseRelatedObjectsAsync(
+                        other, key, targetServer, conn.Database, schema, name));
+                }
+                catch (SqlException ex)
+                {
+                    WarnConnectionSearch(result, key, "object dependencies", ex);
+                }
             }
             catch (Exception ex) when (ex is SqlException or InvalidOperationException or ArgumentException)
             {
-                // An unreachable or misconfigured connection must not break the table read.
+                WarnConnectionSearch(result, key, "table references", ex);
             }
         }
 
         result.GeneratedSummary = BuildSummary(result);
 
         return result;
+    }
+
+    private void WarnConnectionSearch(ReadTableResult result, string key, string search, Exception exception)
+    {
+        _logger.LogWarning(exception, "Unable to search connection {ConnectionKey} for {Search}", key, search);
+        result.ConnectionWarnings.Add($"Could not search connection '{key}' for {search}.");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -468,14 +497,21 @@ public sealed class ReadTableService : IReadTableService
     // ─────────────────────────────────────────────────────────────────────────
 
     private static async Task<List<TableRelatedObject>> GetRelatedObjectsAsync(
-        SqlConnection conn, string fullName)
+        SqlConnection conn, string fullName, string schema, string tableName)
     {
         const string sql = """
-            SELECT s.name, o.name, o.type_desc
+            SELECT DISTINCT s.name, o.name, o.type_desc
             FROM sys.sql_expression_dependencies d
             JOIN sys.objects o ON d.referencing_id = o.object_id
             JOIN sys.schemas s ON o.schema_id      = s.schema_id
-            WHERE d.referenced_id = OBJECT_ID(@tableName)
+            LEFT JOIN sys.servers linked ON linked.name = d.referenced_server_name
+            WHERE (d.referenced_id = OBJECT_ID(@tableName)
+              OR (d.referenced_database_name = DB_NAME()
+                  AND d.referenced_schema_name = @schema
+                  AND d.referenced_entity_name = @table
+                  AND (d.referenced_server_name IS NULL
+                       OR d.referenced_server_name = CONVERT(nvarchar(128), SERVERPROPERTY('ServerName'))
+                       OR linked.data_source = CONVERT(nvarchar(128), SERVERPROPERTY('ServerName')))))
               AND o.type_desc <> 'SQL_TRIGGER'
             ORDER BY o.type_desc, s.name, o.name
             """;
@@ -483,6 +519,8 @@ public sealed class ReadTableService : IReadTableService
         var results = new List<TableRelatedObject>();
         await using var cmd = new SqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("@tableName", fullName);
+        cmd.Parameters.AddWithValue("@schema", schema);
+        cmd.Parameters.AddWithValue("@table", tableName);
 
         await using var reader = await cmd.ExecuteReaderAsync();
         while (await reader.ReadAsync())
@@ -492,6 +530,51 @@ public sealed class ReadTableService : IReadTableService
                 SchemaName = reader.GetString(0),
                 ObjectName = reader.GetString(1),
                 ObjectType = reader.GetString(2),
+            });
+        }
+
+        return results;
+    }
+
+    private static async Task<List<TableRelatedObject>> GetCrossDatabaseRelatedObjectsAsync(
+        SqlConnection conn, string connectionKey, string targetServer, string database, string schema, string tableName)
+    {
+        const string sql = """
+            SELECT DISTINCT s.name, o.name, o.type_desc
+            FROM sys.sql_expression_dependencies d
+            JOIN sys.objects o ON d.referencing_id = o.object_id
+            JOIN sys.schemas s ON o.schema_id = s.schema_id
+            LEFT JOIN sys.servers linked ON linked.name = d.referenced_server_name
+            WHERE d.referenced_database_name = @database
+              AND d.referenced_schema_name = @schema
+              AND d.referenced_entity_name = @table
+              AND o.type_desc <> 'SQL_TRIGGER'
+              AND (
+                  (d.referenced_server_name IS NULL
+                   AND CONVERT(nvarchar(128), SERVERPROPERTY('ServerName')) = @server)
+                  OR d.referenced_server_name = @server
+                  OR linked.data_source = @server
+              )
+            ORDER BY o.type_desc, s.name, o.name
+            """;
+
+        await using var cmd = new SqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("@database", database);
+        cmd.Parameters.AddWithValue("@schema", schema);
+        cmd.Parameters.AddWithValue("@table", tableName);
+        cmd.Parameters.AddWithValue("@server", targetServer);
+
+        var results = new List<TableRelatedObject>();
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            results.Add(new TableRelatedObject
+            {
+                SchemaName = reader.GetString(0),
+                ObjectName = reader.GetString(1),
+                ObjectType = reader.GetString(2),
+                DatabaseName = conn.Database,
+                ConnectionKey = connectionKey,
             });
         }
 

@@ -295,16 +295,22 @@
 
     @if (showRelations()) {
       <div class="relations-panel">
-        @if (r.relatedObjects.length === 0) {
-          <p class="rel-empty">No SPs, views or functions reference this table in the selected database.</p>
+        @for (warning of r.connectionWarnings; track $index) {
+          <p class="rel-empty">{{ warning }}</p>
         }
+        @if (r.relatedObjects.length === 0) {
+          <p class="rel-empty">No recorded object dependencies on this table were found in the configured connections.</p>
+        }
+        <p class="rel-empty">Based on SQL Server dependency metadata; dynamic SQL may not be included.</p>
         <div class="rel-obj-list">
-          @for (obj of r.relatedObjects; track obj.objectName) {
+          @for (obj of r.relatedObjects; track obj.connectionKey + '.' + obj.databaseName + '.' + obj.schemaName + '.' + obj.objectName) {
             <div class="rel-obj-row">
               <span class="rel-type-badge"
                 [style.color]="typeColor(obj.objectType)"
                 [style.background]="typeBg(obj.objectType)">{{ friendlyType(obj.objectType) }}</span>
               <span class="rel-obj-name">
+                @if (obj.connectionKey) { <span class="rel-schema">{{ obj.connectionKey }} / </span> }
+                @if (obj.databaseName) { <span class="rel-schema">{{ obj.databaseName }}.</span> }
                 @if (obj.schemaName) { <span class="rel-schema">{{ obj.schemaName }}.</span> }{{ obj.objectName }}
               </span>
             </div>

@@ -72,6 +72,7 @@ public class TableRelatedObject
     public string ObjectName { get; set; } = string.Empty;
     public string ObjectType { get; set; } = string.Empty; // SQL Server type_desc
     public string DatabaseName { get; set; } = string.Empty; // set only when found via another connection
+    public string ConnectionKey { get; set; } = string.Empty;
 }
 
 public class ReadTableResult
@@ -89,6 +90,7 @@ public class ReadTableResult
     public List<TableRelatedObject>  RelatedObjects { get; set; } = new();
     public List<TableRelatedObject>  InsertProcedures { get; set; } = new();
     public List<TableRelatedObject>  UpdateProcedures { get; set; } = new();
+    public List<string> ConnectionWarnings { get; set; } = new();
 
     public bool HasIdentityColumn   { get; set; }
     public bool HasComputedColumns  { get; set; }

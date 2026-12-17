@@ -62,6 +62,7 @@ export interface TableRelatedObject {
   objectName: string;
   objectType: string;  // SQL Server type_desc
   databaseName?: string; // set only when found via another connection
+  connectionKey?: string;
 }
 
 export interface ReadTableResult {
@@ -77,6 +78,7 @@ export interface ReadTableResult {
   relatedObjects: TableRelatedObject[];
   insertProcedures: TableRelatedObject[];
   updateProcedures: TableRelatedObject[];
+  connectionWarnings: string[];
   hasIdentityColumn: boolean;
   hasComputedColumns: boolean;
   hasTriggers: boolean;
